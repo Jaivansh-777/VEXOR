@@ -3,3 +3,4 @@ numpy
 tokenizers
 datasets
 pytest
+matplotlib

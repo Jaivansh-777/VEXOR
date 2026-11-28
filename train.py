@@ -2,7 +2,9 @@
 
 import argparse
 import csv
+import json
 import math
+import sys
 import time
 from contextlib import nullcontext
 from dataclasses import asdict
@@ -158,8 +160,43 @@ def save_checkpoint(
     tmp_path.replace(ckpt_path)
 
 
+def run_eval_and_log(
+    model: torch.nn.Module,
+    raw_model: Vexor,
+    val_data: np.memmap,
+    tokenizer,
+    args: argparse.Namespace,
+    device: torch.device,
+    device_type: str,
+    amp_ctx,
+    val_writer: csv.writer,
+    val_log_file,
+    step: int,
+    train_loss: float,
+) -> float:
+    """Evaluate validation loss, append to val_log.csv, and print a sample."""
+    val_loss = estimate_val_loss(
+        model,
+        val_data,
+        args.eval_iters,
+        args.micro_batch_size,
+        args.seq_len,
+        device,
+        device_type,
+        amp_ctx,
+    )
+    val_ppl = math.exp(val_loss) if val_loss < 700.0 else float("inf")
+    val_writer.writerow([step, f"{val_loss:.6f}", f"{val_ppl:.6f}", f"{train_loss:.6f}"])
+    val_log_file.flush()
+    print(f"[eval] step {step} | val_loss {val_loss:.4f} | val_ppl {val_ppl:.2f}")
+    print_sample(raw_model, tokenizer, args.sample_prompt, args.sample_tokens, device, amp_ctx)
+    return val_loss
+
+
 def main() -> None:
     """Run VEXOR pre-training."""
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(line_buffering=True)
     args = parse_args()
     torch.manual_seed(args.seed)
 
@@ -182,6 +219,8 @@ def main() -> None:
     args.out_dir.mkdir(parents=True, exist_ok=True)
     ckpt_path = args.out_dir / "ckpt.pt"
     log_path = args.out_dir / "log.csv"
+    val_log_path = args.out_dir / "val_log.csv"
+    meta_path = args.out_dir / "run_meta.json"
 
     start_step = 0
     tokens_seen = 0
@@ -217,16 +256,39 @@ def main() -> None:
 
     tokens_per_step = args.micro_batch_size * args.grad_accum_steps * args.seq_len
     total_steps = max(1, int(math.ceil(args.max_tokens / tokens_per_step)))
+    meta_path.write_text(
+        json.dumps(
+            {
+                "micro_batch_size": args.micro_batch_size,
+                "grad_accum_steps": args.grad_accum_steps,
+                "seq_len": args.seq_len,
+                "tokens_per_step": tokens_per_step,
+                "max_tokens": args.max_tokens,
+                "total_steps": total_steps,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
 
-    log_exists = args.resume and log_path.exists()
-    with log_path.open("a" if log_exists else "w", newline="", encoding="utf-8") as log_file:
+    log_exists = args.resume and log_path.exists() and log_path.stat().st_size > 0
+    val_log_exists = args.resume and val_log_path.exists() and val_log_path.stat().st_size > 0
+    with (
+        log_path.open("a" if log_exists else "w", newline="", encoding="utf-8") as log_file,
+        val_log_path.open("a" if val_log_exists else "w", newline="", encoding="utf-8") as val_log_file,
+    ):
         writer = csv.writer(log_file)
         if not log_exists:
             writer.writerow(["step", "loss", "lr", "tokens_sec", "peak_vram_gb"])
             log_file.flush()
+        val_writer = csv.writer(val_log_file)
+        if not val_log_exists:
+            val_writer.writerow(["step", "val_loss", "val_ppl", "train_loss"])
+            val_log_file.flush()
 
         model.train()
         step = start_step
+        last_loss = 0.0
         while step < total_steps and tokens_seen < args.max_tokens:
             if device_type == "cuda":
                 torch.cuda.synchronize()
@@ -258,6 +320,7 @@ def main() -> None:
 
             step += 1
             tokens_seen += tokens_per_step
+            last_loss = loss_accum
 
             writer.writerow([step, f"{loss_accum:.6f}", f"{lr:.8e}", f"{tokens_sec:.2f}", f"{peak_vram_gb:.4f}"])
             log_file.flush()
@@ -269,22 +332,40 @@ def main() -> None:
                 )
 
             if step % args.eval_interval == 0:
-                val_loss = estimate_val_loss(
+                run_eval_and_log(
                     model,
+                    raw_model,
                     val_data,
-                    args.eval_iters,
-                    args.micro_batch_size,
-                    args.seq_len,
+                    tokenizer,
+                    args,
                     device,
                     device_type,
                     amp_ctx,
+                    val_writer,
+                    val_log_file,
+                    step,
+                    loss_accum,
                 )
-                print(f"[eval] step {step} | val_loss {val_loss:.4f}")
-                print_sample(raw_model, tokenizer, args.sample_prompt, args.sample_tokens, device, amp_ctx)
 
             if step % args.save_interval == 0:
                 save_checkpoint(ckpt_path, raw_model, optimizer, step, tokens_seen, config)
                 print(f"[ckpt] saved {ckpt_path} at step {step}")
+
+        if step > start_step and step % args.eval_interval != 0:
+            run_eval_and_log(
+                model,
+                raw_model,
+                val_data,
+                tokenizer,
+                args,
+                device,
+                device_type,
+                amp_ctx,
+                val_writer,
+                val_log_file,
+                step,
+                last_loss,
+            )
 
         save_checkpoint(ckpt_path, raw_model, optimizer, step, tokens_seen, config)
         print(f"Training complete at step {step} ({tokens_seen:,} tokens). Final checkpoint saved to {ckpt_path}.")
