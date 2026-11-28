@@ -31,7 +31,8 @@ A small language model built and trained from scratch, with one job: be a menaci
 ## Status
 
 - [x] Model, tokenizer, data and training code
-- [ ] GPU speed test
+- [x] GPU speed test
+  - Best: 8,332.6 tokens/sec, ~66.67 hours estimated for 2B tokens (RTX 2050 bf16, `micro_batch=1`, `grad_ckpt=False`, 1.46 GB peak VRAM)
 - [ ] Pretraining run
 - [ ] Persona fine-tune and evals
 - [ ] Browser demo
