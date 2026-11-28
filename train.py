@@ -2,6 +2,7 @@
 
 import argparse
 import csv
+import inspect
 import json
 import math
 import sys
@@ -38,17 +39,74 @@ def parse_args() -> argparse.Namespace:
 
     parser.add_argument("--eval_interval", type=int, default=250, help="Evaluate validation loss every N steps.")
     parser.add_argument("--eval_iters", type=int, default=20, help="Number of batches for validation loss.")
-    parser.add_argument("--save_interval", type=int, default=500, help="Save checkpoint every N steps.")
+    parser.add_argument("--save_interval", type=int, default=500, help="Save checkpoint every N steps (0 to disable).")
+    parser.add_argument(
+        "--save_interval_minutes",
+        type=float,
+        default=None,
+        help="Also save checkpoint every N wall-clock minutes.",
+    )
     parser.add_argument("--log_interval", type=int, default=10, help="Print training metrics every N steps.")
     parser.add_argument("--sample_prompt", type=str, default="Once upon a time", help="Prompt for eval text generation.")
     parser.add_argument("--sample_tokens", type=int, default=64, help="Tokens to generate at each eval.")
 
+    parser.add_argument(
+        "--dtype",
+        type=str,
+        default="bf16",
+        choices=["auto", "bf16", "fp16", "fp32"],
+        help="Precision on CUDA; falls back to fp16 + GradScaler when bf16 is unavailable.",
+    )
+    parser.add_argument(
+        "--time_limit_hours",
+        type=float,
+        default=None,
+        help="Optional wall-clock limit in hours; saves checkpoint and exits cleanly when reached.",
+    )
     parser.add_argument("--compile", action="store_true", help="Enable torch.compile on the model.")
     parser.add_argument("--grad_ckpt", action="store_true", help="Enable activation gradient checkpointing.")
     parser.add_argument("--resume", action="store_true", help="Resume training from out/ckpt.pt.")
     parser.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "cpu"], help="Device to train on.")
     parser.add_argument("--seed", type=int, default=42, help="Random seed.")
     return parser.parse_args()
+
+
+def cuda_supports_bf16() -> bool:
+    """Return True if the active CUDA device natively supports bfloat16 (Ampere+ / sm_80+)."""
+    if not torch.cuda.is_available():
+        return False
+    major, _ = torch.cuda.get_device_capability()
+    if major < 8:
+        return False
+    bf16_fn = getattr(torch.cuda, "is_bf16_supported", None)
+    if bf16_fn is None:
+        return False
+    if "including_emulation" in inspect.signature(bf16_fn).parameters:
+        return bool(bf16_fn(including_emulation=False))
+    return bool(bf16_fn())
+
+
+def _make_grad_scaler(enabled: bool):
+    """Create a CUDA GradScaler compatible across PyTorch 2.x versions."""
+    if not enabled:
+        return None
+    scaler_cls = getattr(torch.amp, "GradScaler", None)
+    if scaler_cls is not None:
+        return scaler_cls("cuda", enabled=True)
+    return torch.cuda.amp.GradScaler(enabled=True)
+
+
+def resolve_amp(device_type: str, requested_dtype: str):
+    """Resolve autocast context, optional GradScaler, and active dtype string."""
+    if device_type != "cuda" or requested_dtype == "fp32":
+        return nullcontext(), None, "fp32"
+
+    if requested_dtype in ("auto", "bf16"):
+        if cuda_supports_bf16():
+            return torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16), None, "bf16"
+        print("[amp] Native CUDA bf16 unavailable; falling back to fp16 + GradScaler.")
+
+    return torch.amp.autocast(device_type="cuda", dtype=torch.float16), _make_grad_scaler(True), "fp16"
 
 
 def get_lr(step: int, total_steps: int, warmup_steps: int, peak_lr: float) -> float:
@@ -144,6 +202,7 @@ def save_checkpoint(
     step: int,
     tokens_seen: int,
     config: VexorConfig,
+    scaler=None,
 ) -> None:
     """Atomically write a training checkpoint to ckpt_path."""
     tmp_path = ckpt_path.with_suffix(".pt.tmp")
@@ -154,6 +213,7 @@ def save_checkpoint(
             "step": step,
             "tokens_seen": tokens_seen,
             "config": asdict(config),
+            "scaler": scaler.state_dict() if scaler is not None else None,
         },
         tmp_path,
     )
@@ -195,6 +255,7 @@ def run_eval_and_log(
 
 def main() -> None:
     """Run VEXOR pre-training."""
+    run_start = time.monotonic()
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(line_buffering=True)
     args = parse_args()
@@ -208,9 +269,8 @@ def main() -> None:
 
     if device_type == "cuda":
         torch.cuda.manual_seed(args.seed)
-        amp_ctx = torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16)
-    else:
-        amp_ctx = nullcontext()
+    amp_ctx, scaler, active_dtype = resolve_amp(device_type, args.dtype)
+    print(f"[train] device={device_type} | dtype={active_dtype} | grad_scaler={scaler is not None}")
 
     train_data = np.memmap(args.data_dir / "train.bin", dtype=np.uint16, mode="r")
     val_data = np.memmap(args.data_dir / "val.bin", dtype=np.uint16, mode="r")
@@ -248,11 +308,18 @@ def main() -> None:
     if ckpt_data is not None:
         raw_model.load_state_dict(ckpt_data["model"])
         optimizer.load_state_dict(ckpt_data["optimizer"])
+        if scaler is not None and ckpt_data.get("scaler") is not None:
+            scaler.load_state_dict(ckpt_data["scaler"])
         start_step = int(ckpt_data["step"])
         tokens_seen = int(ckpt_data.get("tokens_seen", 0))
         print(f"Resumed from {ckpt_path} at step {start_step} ({tokens_seen:,} tokens seen)")
 
-    model: torch.nn.Module = torch.compile(raw_model) if args.compile else raw_model
+    model: torch.nn.Module = raw_model
+    if args.compile:
+        if device_type == "cuda" and torch.cuda.get_device_capability()[0] < 7:
+            print("[warn] CUDA compute capability < 7.0 does not support Triton/torch.compile; running eager mode.")
+        else:
+            model = torch.compile(raw_model)
 
     tokens_per_step = args.micro_batch_size * args.grad_accum_steps * args.seq_len
     total_steps = max(1, int(math.ceil(args.max_tokens / tokens_per_step)))
@@ -265,11 +332,20 @@ def main() -> None:
                 "tokens_per_step": tokens_per_step,
                 "max_tokens": args.max_tokens,
                 "total_steps": total_steps,
+                "dtype": active_dtype,
             },
             indent=2,
         ),
         encoding="utf-8",
     )
+
+    time_limit_sec = args.time_limit_hours * 3600.0 if args.time_limit_hours is not None else None
+    save_interval_sec = (
+        args.save_interval_minutes * 60.0
+        if args.save_interval_minutes is not None and args.save_interval_minutes > 0
+        else None
+    )
+    last_save_time = time.monotonic()
 
     log_exists = args.resume and log_path.exists() and log_path.stat().st_size > 0
     val_log_exists = args.resume and val_log_path.exists() and val_log_path.stat().st_size > 0
@@ -289,7 +365,16 @@ def main() -> None:
         model.train()
         step = start_step
         last_loss = 0.0
+        hit_time_limit = False
         while step < total_steps and tokens_seen < args.max_tokens:
+            if time_limit_sec is not None and (time.monotonic() - run_start) >= time_limit_sec:
+                hit_time_limit = True
+                print(
+                    f"[time_limit] Reached {args.time_limit_hours:.3f}h limit at step {step} "
+                    f"({tokens_seen:,} tokens). Saving checkpoint and exiting."
+                )
+                break
+
             if device_type == "cuda":
                 torch.cuda.synchronize()
             t0 = time.perf_counter()
@@ -307,10 +392,19 @@ def main() -> None:
                 assert loss is not None
                 scaled_loss = loss / args.grad_accum_steps
                 loss_accum += scaled_loss.detach().item()
-                scaled_loss.backward()
+                if scaler is not None:
+                    scaler.scale(scaled_loss).backward()
+                else:
+                    scaled_loss.backward()
 
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            optimizer.step()
+            if scaler is not None:
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                optimizer.step()
 
             if device_type == "cuda":
                 torch.cuda.synchronize()
@@ -331,7 +425,7 @@ def main() -> None:
                     f"tok/s {tokens_sec:,.0f} | vram {peak_vram_gb:.2f} GB | tokens {tokens_seen:,}"
                 )
 
-            if step % args.eval_interval == 0:
+            if args.eval_interval > 0 and step % args.eval_interval == 0:
                 run_eval_and_log(
                     model,
                     raw_model,
@@ -347,11 +441,22 @@ def main() -> None:
                     loss_accum,
                 )
 
-            if step % args.save_interval == 0:
-                save_checkpoint(ckpt_path, raw_model, optimizer, step, tokens_seen, config)
+            step_save_due = args.save_interval > 0 and (step % args.save_interval == 0)
+            time_save_due = save_interval_sec is not None and (time.monotonic() - last_save_time) >= save_interval_sec
+            if step_save_due or time_save_due:
+                save_checkpoint(ckpt_path, raw_model, optimizer, step, tokens_seen, config, scaler=scaler)
+                last_save_time = time.monotonic()
                 print(f"[ckpt] saved {ckpt_path} at step {step}")
 
-        if step > start_step and step % args.eval_interval != 0:
+            if time_limit_sec is not None and (time.monotonic() - run_start) >= time_limit_sec:
+                hit_time_limit = True
+                print(
+                    f"[time_limit] Reached {args.time_limit_hours:.3f}h limit at step {step} "
+                    f"({tokens_seen:,} tokens). Saving checkpoint and exiting."
+                )
+                break
+
+        if step > start_step and (args.eval_interval <= 0 or step % args.eval_interval != 0) and not hit_time_limit:
             run_eval_and_log(
                 model,
                 raw_model,
@@ -367,8 +472,9 @@ def main() -> None:
                 last_loss,
             )
 
-        save_checkpoint(ckpt_path, raw_model, optimizer, step, tokens_seen, config)
-        print(f"Training complete at step {step} ({tokens_seen:,} tokens). Final checkpoint saved to {ckpt_path}.")
+        save_checkpoint(ckpt_path, raw_model, optimizer, step, tokens_seen, config, scaler=scaler)
+        reason = "Time limit reached" if hit_time_limit else "Training complete"
+        print(f"{reason} at step {step} ({tokens_seen:,} tokens). Final checkpoint saved to {ckpt_path}.")
 
 
 if __name__ == "__main__":
